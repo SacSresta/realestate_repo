@@ -1,94 +1,147 @@
-# First, let's reload our data since the kernel was restarted
+"""Geocode a small, explicit sample of property records with Nominatim.
+
+The input CSV must contain an `address` column. Rows are limited by default so
+running the script cannot accidentally send an entire housing dataset to a
+public geocoding service.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+from typing import Any
+
 import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from geopy.geocoders import Nominatim
 from geopy.extra.rate_limiter import RateLimiter
-import folium
-from folium.plugins import MarkerCluster
-import requests
-import time
+from geopy.geocoders import Nominatim
 
-# Load the data
-df = pd.read_csv(r'E:\Realestate_Research\notebook\cleaned_realestate_housing_data_2022.csv')
 
-# Convert the price from string to numeric again
-def convert_price(price_str):
-    if pd.isna(price_str):
-        return None
-    try:
-        return float(''.join(c for c in str(price_str) if c.isdigit() or c == '.'))
-    except:
-        return None
+def _text(value: Any) -> str:
+    """Convert a CSV value to clean text, treating missing values as empty."""
+    if pd.isna(value):
+        return ""
+    return str(value).strip()
 
-# Apply the conversion
-df['price_numeric'] = df['soldPrice'].apply(convert_price)
 
-# Create a geocoder with rate limiting to avoid being blocked
-# Increase the delay to 2 seconds to avoid timeouts
-geolocator = Nominatim(user_agent="real_estate_analysis", timeout=10)
-geocode = RateLimiter(geolocator.geocode, min_delay_seconds=2, max_retries=3, error_wait_seconds=5)
+def _full_address(row: pd.Series) -> str:
+    parts = [
+        _text(row.get("address")),
+        _text(row.get("suburb")),
+        _text(row.get("state")),
+        _text(row.get("postcode")),
+        "Australia",
+    ]
+    return ", ".join(part for part in parts if part)
 
-# Let's show the first few addresses to understand their format
-print("Sample addresses in the dataset:")
-print(df['address'].head(10))
-print(f"Total addresses: {df.shape[0]}")
 
-# To avoid geocoding all 722K+ addresses, let's create a VERY small sample
-# Reducing from 2000 to just 10 addresses to avoid rate limiting
-#sample_size = 10
-#df_sample = df.dropna(subset=['address']).sample(sample_size, random_state=42)
-df_sample = df.dropna(subset=['address'])
-# Geocode the sample addresses
-def geocode_address(address, suburb, state, postcode):
-    full_address = f"{address}, {suburb}, {state} {postcode}, Australia"
-    try:
-        print(f"Geocoding: {full_address}")
-        location = geocode(full_address)
-        if location:
-            print(f"Success: {full_address}")
-            return (location.latitude, location.longitude)
-        else:
-            # Try with just suburb, state and postcode if specific address fails
-            print(f"Trying fallback for: {full_address}")
-            fallback_address = f"{suburb}, {state} {postcode}, Australia"
-            location = geocode(fallback_address)
-            if location:
-                print(f"Fallback success: {fallback_address}")
-                return (location.latitude, location.longitude)
-            else:
-                print(f"Failed to geocode: {full_address}")
-                return None
-    except Exception as e:
-        print(f"Error geocoding {full_address}: {e}")
+def geocode_row(row: pd.Series, geocode: RateLimiter):
+    """Geocode one property, then retry at suburb level if needed."""
+    address = _full_address(row)
+    if not address:
         return None
 
-# Process addresses one by one with error handling
-coords_data = []
-for idx, row in df_sample.iterrows():
-    try:
-        coords = geocode_address(row['address'], row['suburb'], row['state'], row['postcode'])
-        coords_data.append((idx, coords))
-        # Extra sleep between requests
-        time.sleep(1)
-    except Exception as e:
-        print(f"Error processing row {idx}: {e}")
-        coords_data.append((idx, None))
-        time.sleep(3)  # Longer sleep on error
-df_sample['coords'] = None
-# Now update the dataframe safely
-for idx, coords in coords_data:
-    df_sample.at[idx, 'coords'] = coords
+    location = geocode(address)
+    if location is None:
+        fallback = ", ".join(
+            part
+            for part in (
+                _text(row.get("suburb")),
+                _text(row.get("state")),
+                _text(row.get("postcode")),
+                "Australia",
+            )
+            if part
+        )
+        if fallback and fallback != address:
+            location = geocode(fallback)
 
-# Split the coordinates into separate columns
-df_sample['latitude'] = df_sample['coords'].apply(lambda x: x[0] if x else None)
-df_sample['longitude'] = df_sample['coords'].apply(lambda x: x[1] if x else None)
+    if location is None:
+        return None
+    return location.latitude, location.longitude
 
-# Show the results
-print("\nGeocoding Results:")
-print(df_sample[['address', 'suburb', 'state', 'postcode', 'latitude', 'longitude']].head())
-df_sample.to_csv(r'E:\Realestate_Research\notebook\geocoded_realestate_housing_data_2022.csv', index=False)
-# Count how many addresses were successfully geocoded
-successful = df_sample['latitude'].notna().sum()
-print(f"\nSuccessfully geocoded {successful} out of {len(df_sample)} addresses.")
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, type=Path, help="Input properties CSV")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("geocoded_properties.csv"),
+        help="Output CSV path (default: geocoded_properties.csv)",
+    )
+    parser.add_argument(
+        "--sample-size",
+        type=int,
+        default=10,
+        help="Rows to geocode (default: 10; use 0 to explicitly process every row)",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=2.0,
+        help="Minimum seconds between geocoding requests (default: 2)",
+    )
+    parser.add_argument(
+        "--user-agent",
+        default=os.getenv("GEOCODER_USER_AGENT"),
+        help="Identifying Nominatim user agent; may also be set with GEOCODER_USER_AGENT",
+    )
+    args = parser.parse_args()
+    if args.sample_size < 0:
+        parser.error("--sample-size must be zero or a positive integer")
+    if args.delay <= 0:
+        parser.error("--delay must be greater than zero")
+    if not args.user_agent:
+        parser.error(
+            "Set GEOCODER_USER_AGENT or pass --user-agent with an identifying value "
+            "and contact address"
+        )
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.input.is_file():
+        raise FileNotFoundError(f"Input CSV does not exist: {args.input}")
+
+    properties = pd.read_csv(args.input)
+    if "address" not in properties.columns:
+        raise ValueError("Input CSV must contain an 'address' column")
+    if properties.empty:
+        raise ValueError("Input CSV contains no property rows")
+
+    if args.sample_size:
+        properties = properties.sample(
+            n=min(args.sample_size, len(properties)),
+            random_state=42,
+        ).copy()
+    else:
+        properties = properties.copy()
+
+    geolocator = Nominatim(user_agent=args.user_agent, timeout=10)
+    geocode = RateLimiter(
+        geolocator.geocode,
+        min_delay_seconds=args.delay,
+        max_retries=3,
+        error_wait_seconds=5,
+        swallow_exceptions=True,
+    )
+
+    coordinates = [geocode_row(row, geocode) for _, row in properties.iterrows()]
+    properties["latitude"] = [
+        coordinate[0] if coordinate else None for coordinate in coordinates
+    ]
+    properties["longitude"] = [
+        coordinate[1] if coordinate else None for coordinate in coordinates
+    ]
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    properties.to_csv(args.output, index=False)
+    located = properties["latitude"].notna().sum()
+    print(f"Geocoded {located} of {len(properties)} selected rows.")
+    print(f"Saved results to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
